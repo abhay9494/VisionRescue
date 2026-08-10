@@ -1,0 +1,12 @@
+venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+accident_frames/
+accident_images/
+data/
+saved_models/
+*.pth
+.env
+.DS_Store
