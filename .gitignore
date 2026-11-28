@@ -10,3 +10,7 @@ saved_models/
 *.pth
 .env
 .DS_Store
+models/
+eval_videos/
+# test videos stay local (GitHub rejects files over 100 MB)
+*.mp4

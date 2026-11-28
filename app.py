@@ -1,18 +1,21 @@
 import streamlit as st
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
 import cv2
 import tempfile
-import numpy as np
 import os
-from PIL import Image
 from datetime import datetime
 import smtplib
 from email.message import EmailMessage
 import time
-import base64
 from pathlib import Path
+
+from detector import (
+    PROJECT_DIR, SHORT_CLIP_SAMPLE_SEC, SHORT_CLIP_SEC, VLM_EVENT_DEFAULTS, EventTracker, FrameSampler,
+    event_config_for, load_detector, load_env, resolve_model_path, sample_period,
+)
+from vlm_detector import resolve_vlm_dir, vlm_available
+
+# Personal settings (e-mail addresses, app password, model path) come only from .env
+load_env()
 
 # ─────────────────────────────────────────────
 # Page Configuration
@@ -276,82 +279,41 @@ st.markdown("""
 
 
 # ─────────────────────────────────────────────
-# CNN Model Definition (matches saved .pth)
-# ─────────────────────────────────────────────
-class AccidentCNN(nn.Module):
-    def __init__(self):
-        super(AccidentCNN, self).__init__()
-        self.features = nn.Sequential(
-            nn.Conv2d(3, 32, kernel_size=3),
-            nn.ReLU(),
-            nn.MaxPool2d(2),
-
-            nn.Conv2d(32, 64, kernel_size=3),
-            nn.ReLU(),
-            nn.MaxPool2d(2),
-
-            nn.Conv2d(64, 128, kernel_size=3),
-            nn.ReLU(),
-            nn.MaxPool2d(2),
-
-            nn.Conv2d(128, 256, kernel_size=3),
-            nn.ReLU(),
-            nn.MaxPool2d(2),
-        )
-        self.classifier = nn.Sequential(
-            nn.Flatten(),
-            nn.Linear(256 * 13 * 13, 512),
-            nn.ReLU(),
-            nn.Dropout(0.5),
-            nn.Linear(512, 2),
-        )
-
-    def forward(self, x):
-        return self.classifier(self.features(x))
-
-
-# ─────────────────────────────────────────────
 # Session State Defaults
 # ─────────────────────────────────────────────
 if "total_frames"    not in st.session_state: st.session_state.total_frames    = 0
 if "accident_count"  not in st.session_state: st.session_state.accident_count  = 0
 if "alert_log"       not in st.session_state: st.session_state.alert_log       = []
 if "emails_sent"     not in st.session_state: st.session_state.emails_sent     = 0
-if "model_loaded"    not in st.session_state: st.session_state.model_loaded    = False
-if "prob_buffer"     not in st.session_state: st.session_state.prob_buffer     = []
 
 
 # ─────────────────────────────────────────────
 # Load Model (cached)
 # ─────────────────────────────────────────────
-MODEL_PATH = "saved_models/accident_model.pth"
+FRAMES_DIR = PROJECT_DIR / "accident_frames"
+DETECTOR_CHOICE = os.getenv("DETECTOR", "vlm").strip().lower() or "vlm"
 
-@st.cache_resource(show_spinner=False)
+
+def _model_key() -> str:
+    """Changes whenever the model files change, so the cached model is reloaded."""
+    if DETECTOR_CHOICE == "vlm" and vlm_available():
+        p = resolve_vlm_dir() / "openvino_language_model.bin"
+        return f"vlm:{p}:{p.stat().st_mtime if p.exists() else 0}"
+    p = resolve_model_path()
+    return f"cnn:{p}:{p.stat().st_mtime if p and p.exists() else 0}"
+
+
+@st.cache_resource(show_spinner="Loading the accident-detection model (first start compiles it for your GPU, ~1 min)...")
+def _load_detector(key: str):
+    return load_detector(DETECTOR_CHOICE)
+
+
 def load_model():
-    if not os.path.exists(MODEL_PATH):
-        return None
-    device = torch.device("cpu")
-    model = AccidentCNN()
     try:
-        state = torch.load(MODEL_PATH, map_location=device)
-        model.load_state_dict(state)
-        model.eval()
-        return model
+        return _load_detector(_model_key())
     except Exception as e:
         st.error(f"Model load error: {e}")
         return None
-
-
-# ─────────────────────────────────────────────
-# Frame Preprocessing
-# ─────────────────────────────────────────────
-def preprocess_frame(frame: np.ndarray) -> torch.Tensor:
-    img = cv2.resize(frame, (250, 250))
-    img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-    img = img.astype(np.float32) / 255.0
-    img = (img - 0.5) / 0.5
-    img = np.transpose(img, (2, 0, 1))
-    return torch.tensor(img, dtype=torch.float32).unsqueeze(0)
 
 
 # ─────────────────────────────────────────────
@@ -386,21 +348,42 @@ def send_email_alert(image_path: str, email_cfg: dict) -> bool:
 # Video Processing Loop
 # ─────────────────────────────────────────────
 def run_detection(video_source, threshold: float, cooldown: int,
-                  enable_email: bool, email_cfg: dict, skip_frames: int = 2):
+                  enable_email: bool, email_cfg: dict, skip_frames: int = 2,
+                  window_sec: float | None = None, is_live: bool = False,
+                  sample_sec: float | None = None):
     model = load_model()
     if model is None:
-        st.error("❌ Model not found! Please ensure `saved_models/accident_model.pth` exists.")
+        st.error("❌ Model not found! Run `python download_model.py` (or train the CNN with `python train.py`).")
         return
 
     cap = cv2.VideoCapture(video_source)
     if not cap.isOpened():
         st.error("❌ Unable to open video source.")
         return
+    if is_live:
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)  # analyse the newest frame, not a backlog
 
-    os.makedirs("accident_frames", exist_ok=True)
+    FRAMES_DIR.mkdir(exist_ok=True)
     st.toast("⏳ Video processing started...", icon="⏳")
-    
-    total_video_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    if not fps or fps != fps or fps > 240:  # missing / NaN / bogus stream metadata
+        fps = 25.0
+    is_vlm = model.info.sample_sec > 0
+    tracker = EventTracker(event_config_for(
+        model, threshold=threshold, window_sec=window_sec, cooldown_sec=float(cooldown),
+    ))
+    total_video_frames = 0 if is_live else int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    # VLM: one analysed frame per `period` seconds of video (twice per second for short
+    # clips, where a crash may be on screen for only a moment); CNN: every Nth frame.
+    period = sample_period(model, None if is_live else total_video_frames / fps, sample_sec) if is_vlm else 0.0
+    sampler = FrameSampler(period, skip_frames)
+    if is_vlm:
+        st.caption(f"🧠 Analysing one frame every {period:g} s of video "
+                   f"(about 2–5 s of computing per analysed frame on this laptop).")
+    display_every = 0.25 if is_vlm else 0.0   # keep the picture moving between VLM checks
+    live_start = time.monotonic()
+
     video_progress = None
     if total_video_frames > 0:
         video_progress = st.progress(0, text="Processing video frames...")
@@ -417,77 +400,78 @@ def run_detection(video_source, threshold: float, cooldown: int,
     log_placeholder   = st.empty()
     stop_btn          = st.button("⏹ Stop Detection", key="stop_btn")
 
-    last_alert_time   = 0
     frame_idx         = 0
+    last_shown        = -float("inf")
+    d                 = None
+    timeline          = []          # (video second, P(accident)) for the summary chart
+    events            = []          # video times at which accident events started
     st.session_state.total_frames   = 0
     st.session_state.accident_count = 0
-    st.session_state.prob_buffer    = []
 
     while cap.isOpened():
         if stop_btn:
             break
 
-        ret, frame = cap.read()
+        if not cap.grab():
+            break
+        frame_idx += 1
+        # Video time keeps the window/cooldown correct however fast the file is processed
+        t = (time.monotonic() - live_start) if is_live else (frame_idx - 1) / fps
+
+        if video_progress and total_video_frames > 0 and frame_idx % 5 == 0:
+            prog = min(frame_idx / total_video_frames, 1.0)
+            video_progress.progress(prog, text=f"Processing frame {frame_idx} of {total_video_frames}")
+
+        analyse = sampler.take(t)
+        if not analyse and (d is None or display_every == 0 or t - last_shown < display_every):
+            continue                     # skipped frames are never converted to pixels
+        ret, frame = cap.retrieve()
         if not ret:
             break
 
-        frame_idx += 1
-        
-        if video_progress and total_video_frames > 0:
-            prog = min(frame_idx / total_video_frames, 1.0)
-            video_progress.progress(prog, text=f"Processing frame {frame_idx} of {total_video_frames}")
-            
-        if frame_idx % max(1, skip_frames) != 0:
-            continue
+        if analyse:
+            st.session_state.total_frames += 1
+            d = tracker.update(t, model.predict(frame))
+            timeline.append((round(t, 2), d.prob))
+            st.session_state.accident_count = tracker.event_count
 
-        st.session_state.total_frames += 1
-        img_tensor = preprocess_frame(frame)
+        is_accident  = d.in_event
+        acc_prob     = d.smoothed_prob          # mean P(accident) over the window
+        label     = "🚨 Accident Detected" if is_accident else "✅ No Accident"
+        color_bgr = (0, 0, 220) if is_accident else (0, 200, 80)
 
-        with torch.no_grad():
-            outputs = model(img_tensor)
-            probs   = F.softmax(outputs, dim=1)
-            raw_prob = probs[0][1].item()
-            
-        st.session_state.prob_buffer.append(raw_prob)
-        if len(st.session_state.prob_buffer) > 10:
-            st.session_state.prob_buffer.pop(0)
-            
-        no_acc_prob = sum(st.session_state.prob_buffer) / len(st.session_state.prob_buffer)
-
-        is_accident = no_acc_prob < 0.50
-        
-        if is_accident:
-            label = "🚨 Accident Happened"
-            display_prob = 1.0 - no_acc_prob
-        else:
-            label = "✅ No accident occured"
-            display_prob = no_acc_prob
-            
-        color_bgr   = (0, 0, 220) if is_accident else (0, 200, 80)
-
-        if is_accident:
-            st.session_state.accident_count += 1
-
-        # Draw on frame
+        # Draw on frame (banner scaled to the frame so 4K and 360p both stay readable)
         overlay = frame.copy()
-        cv2.rectangle(overlay, (0, 0), (frame.shape[1], 60), (0, 0, 0), -1)
+        bar_h = max(40, frame.shape[0] // 14)
+        cv2.rectangle(overlay, (0, 0), (frame.shape[1], bar_h), (0, 0, 0), -1)
         cv2.addWeighted(overlay, 0.6, frame, 0.4, 0, frame)
         cv2.putText(
             frame,
-            f"{'ACCIDENT DETECTED!' if is_accident else 'NO ACCIDENT'} ({display_prob:.1%})",
-            (15, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.0, color_bgr, 2, cv2.LINE_AA,
+            f"{'ACCIDENT DETECTED!' if is_accident else 'NO ACCIDENT'}  P(accident) {acc_prob:.0%}",
+            (15, int(bar_h * 0.7)), cv2.FONT_HERSHEY_SIMPLEX, bar_h / 60, color_bgr,
+            max(2, bar_h // 30), cv2.LINE_AA,
         )
 
         # Display video
         frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        frame_placeholder.image(frame_rgb, use_column_width=True)
+        frame_placeholder.image(frame_rgb, width="stretch")
+        last_shown = t
+        if not analyse:
+            continue
 
         # Stats panel
-        prob_placeholder.progress(display_prob)
+        prob_placeholder.progress(min(max(acc_prob, 0.0), 1.0))
+        if is_vlm and hasattr(model, "last_answers"):
+            p_scene, p_confirm = model.last_answers
+            detail = (f"scene check {p_scene:.0%} · strict check "
+                      f"{'skipped (clear no)' if p_confirm is None else f'{p_confirm:.0%}'}")
+        else:
+            detail = f"votes {d.hit_ratio:.0%} ≥ {tracker.cfg.threshold:.0%}"
         label_placeholder.markdown(
             f"<div class='{'alert-accident' if is_accident else 'alert-safe'}'>"
             f"<b>{label}</b><br>"
-            f"<span style='color:var(--muted);font-size:0.9rem'>Confidence: {display_prob:.1%}</span>"
+            f"<span style='color:var(--muted);font-size:0.9rem'>P(accident): {acc_prob:.1%} "
+            f"(alert at {tracker.cfg.threshold:.0%})<br>{detail}</span>"
             f"</div>",
             unsafe_allow_html=True,
         )
@@ -502,49 +486,60 @@ def run_detection(video_source, threshold: float, cooldown: int,
             unsafe_allow_html=True,
         )
 
-        # Alert logic
-        current_time = time.time()
-        frame_path = ""
-        if is_accident and (current_time - last_alert_time) > cooldown:
-            timestamp  = datetime.now().strftime("%Y%m%d_%H%M%S")
-            frame_path = f"accident_frames/accident_{timestamp}.jpg"
-            cv2.imwrite(frame_path, frame)
+        # Alert once per accident event (cooldown measured in video time)
+        if d.event_started:
+            events.append(t)
+            frame_path = ""
+            if d.alert:
+                timestamp  = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
+                frame_path = str(FRAMES_DIR / f"accident_{timestamp}.jpg")
+                cv2.imwrite(frame_path, frame)
+                if enable_email and all(email_cfg.values()):
+                    if send_email_alert(frame_path, email_cfg):
+                        st.session_state.emails_sent += 1
 
-            # Email
-            if enable_email and all(email_cfg.values()):
-                if send_email_alert(frame_path, email_cfg):
-                    st.session_state.emails_sent += 1
-            last_alert_time = current_time
+            st.session_state.alert_log.append({
+                "time": datetime.now().strftime("%H:%M:%S"),
+                "video_t": None if is_live else t,
+                "prob": acc_prob,
+                "path": frame_path,
+                "is_accident": True,
+            })
+            if len(st.session_state.alert_log) > 500:
+                st.session_state.alert_log.pop(0)
 
-        # Log event for every processed frame
-        st.session_state.alert_log.append({
-            "time": datetime.now().strftime("%H:%M:%S"),
-            "prob": display_prob,
-            "path": frame_path,
-            "is_accident": is_accident
-        })
-        if len(st.session_state.alert_log) > 500:
-            st.session_state.alert_log.pop(0)
-
-        # Update log display
-        log_html = "<div class='log-container'>"
-        for entry in reversed(st.session_state.alert_log[-20:]):
-            badge = "<span class='log-badge-accident'>ACCIDENT</span>" if entry.get("is_accident") else "<span class='log-badge-safe'>NO ACCIDENT</span>"
-            log_html += (
-                f"<div class='log-entry'>"
-                f"<span class='log-time'>{entry['time']}</span>"
-                f"{badge}"
-                f"<span style='color:var(--muted)'>{entry['prob']:.1%} confidence</span>"
-                f"</div>"
-            )
-        log_html += "</div>"
-        log_placeholder.markdown(log_html, unsafe_allow_html=True)
+            log_html = "<div class='log-container'>"
+            for entry in reversed(st.session_state.alert_log[-20:]):
+                at = f" @ {entry['video_t']:.1f}s" if entry.get("video_t") is not None else ""
+                log_html += (
+                    f"<div class='log-entry'>"
+                    f"<span class='log-time'>{entry['time']}{at}</span>"
+                    f"<span class='log-badge-accident'>ACCIDENT</span>"
+                    f"<span style='color:var(--muted)'>P(accident) {entry['prob']:.1%}</span>"
+                    f"</div>"
+                )
+            log_html += "</div>"
+            log_placeholder.markdown(log_html, unsafe_allow_html=True)
 
     cap.release()
     if video_progress:
         video_progress.empty()
     st.toast("✅ Video processing completed!", icon="✅")
-    st.success("✅ Detection complete. All frames processed.")
+
+    # Verdict for the whole clip
+    if events:
+        where = "" if is_live else " at " + ", ".join(f"{e:.1f}s" for e in events[:10])
+        st.error(f"🚨 **Accident detected** — {len(events)} event(s){where}")
+    else:
+        st.success("✅ **No accident detected** in this video.")
+    if len(timeline) > 1 and not is_live:
+        st.caption(
+            f"P(accident) of every analysed frame — an accident is raised when a frame reaches "
+            f"{tracker.cfg.threshold:.0%}" + (
+                " (both questions to the model must agree)" if is_vlm else
+                f" in {tracker.cfg.min_hit_ratio:.0%} of the frames within {tracker.cfg.window_sec:g} s")
+        )
+        st.line_chart({"P(accident)": dict(timeline)}, x_label="video time (s)", y_label="P(accident)")
 
 
 # ═══════════════════════════════════════════════
@@ -562,30 +557,72 @@ with st.sidebar:
     st.divider()
 
     st.markdown("### ⚙️ Detection Settings")
+    _model = load_model()
+    _is_vlm = bool(_model and _model.info.sample_sec > 0)
+    if _model:
+        st.caption(f"🧠 {_model.info.name or _model.info.arch}")
+    _default_thr = round(min(max(_model.info.threshold if _model else 0.5, 0.20), 0.95) / 0.05) * 0.05
     threshold = st.slider(
-        "Detection Threshold", min_value=0.40, max_value=0.95,
-        value=0.70, step=0.05,
-        help="Probability above which a frame is classified as an accident",
+        "Detection Threshold", min_value=0.20, max_value=0.95,
+        value=float(_default_thr), step=0.05,
+        help="P(accident) a frame must reach to count as a vote for 'accident'. "
+             "Default is the value calibrated for the loaded model. "
+             "Lower = catches more accidents but more false alarms.",
+    )
+    _default_window = float(VLM_EVENT_DEFAULTS["window_sec"]) if _is_vlm else 1.0
+    window_sec = st.slider(
+        "Confirmation Window (seconds)", min_value=0.0 if _is_vlm else 0.5, max_value=5.0,
+        value=_default_window, step=0.25,
+        help=("0 = one analysed frame decides. Each frame is already double-checked: the model "
+              "answers two differently worded questions and both must agree. Raise this (e.g. 2 s) "
+              "to also require the next analysed frame to agree — fewer alarms on 24/7 streams, "
+              "but crashes visible for only a moment can be missed.")
+        if _is_vlm else
+        "An accident is raised only when the analysed frames in this window agree. "
+        "Longer = fewer false alarms, but very short crashes may be missed.",
     )
     cooldown = st.slider(
         "Alert Cooldown (seconds)", min_value=3, max_value=60,
         value=8, step=1,
-        help="Minimum gap between successive alerts to avoid spam",
+        help="Minimum video time between successive alerts to avoid spam",
     )
-    skip_frames = st.slider(
-        "Process Every Nth Frame", min_value=1, max_value=10,
-        value=2, step=1,
-        help="Skip frames for faster processing (higher = faster but less accurate)",
-    )
+    if _is_vlm:
+        sample_sec = st.slider(
+            "Analyse One Frame Every (seconds)", min_value=0.5, max_value=3.0,
+            value=float(VLM_EVENT_DEFAULTS["sample_sec"]), step=0.25,
+            help="The vision-language model takes about 2–5 s per analysed frame on the Iris Xe GPU. "
+                 f"Videos shorter than {SHORT_CLIP_SEC:g} s are always analysed every "
+                 f"{SHORT_CLIP_SAMPLE_SEC:g} s. Smaller = catches briefer crashes but slower processing.",
+        )
+        skip_frames = 1
+    else:
+        sample_sec = None
+        skip_frames = st.slider(
+            "Process Every Nth Frame", min_value=1, max_value=10,
+            value=2, step=1,
+            help="Skip frames for faster processing (higher = faster but less accurate)",
+        )
 
     st.divider()
 
     st.markdown("### 📧 Email Alert Settings")
-    enable_email = st.toggle("Enable Email Alerts", value=True)
+    env_sender    = os.getenv("SENDER_EMAIL", "").strip()
+    env_password  = os.getenv("GMAIL_APP_PASSWORD", "").strip()
+    env_recipient = os.getenv("RECIPIENT_EMAIL", "").strip()
+    enable_email = st.toggle(
+        "Enable Email Alerts", value=bool(env_sender and env_password and env_recipient),
+    )
     if enable_email:
-        sender_email  = st.text_input("Sender Gmail",       value="",  key="sender")
-        app_password  = st.text_input("Gmail App Password",  value="", type="password", key="apppass")
-        recip_email   = st.text_input("Recipient Email",    value="",     key="recip")
+        sender_email = st.text_input("Sender Gmail", value=env_sender, key="sender")
+        # The password is never sent to the browser: leave blank to use GMAIL_APP_PASSWORD from .env
+        typed_password = st.text_input(
+            "Gmail App Password", value="", type="password", key="apppass",
+            placeholder="Using GMAIL_APP_PASSWORD from .env" if env_password else "Set GMAIL_APP_PASSWORD in .env",
+        )
+        app_password = typed_password.strip() or env_password
+        recip_email  = st.text_input("Recipient Email", value=env_recipient, key="recip")
+        if not (sender_email and app_password and recip_email):
+            st.caption("⚠️ Fill SENDER_EMAIL, GMAIL_APP_PASSWORD and RECIPIENT_EMAIL in `.env` to send alerts.")
         st.caption("💡 Use a [Gmail App Password](https://support.google.com/accounts/answer/185833), not your regular password.")
     else:
         sender_email = app_password = recip_email = ""
@@ -618,16 +655,31 @@ with st.sidebar:
 # ═══════════════════════════════════════════════
 
 # Hero Banner
-model_exists = os.path.exists(MODEL_PATH)
-model_size_kb = round(os.path.getsize(MODEL_PATH) / 1024) if model_exists else 0
+model_exists  = _model is not None
+model_info    = _model.info if _model else None
+if model_info and model_info.arch == "qwen3.5-vlm":
+    model_name   = "Qwen3.5 VLM"
+    input_size   = f"{model_info.input_hw[0]} px"
+    status_text  = f"System Online · {model_info.name} · runs 100% locally"
+    tech_line    = "Vision-Language Model (Qwen3.5) · Intel OpenVINO · OpenCV · Streamlit"
+elif model_info:
+    model_name   = {"mobilenet_v3_large": "MobileNetV3", "legacy_cnn": "CNN"}.get(model_info.arch, model_info.arch)
+    input_size   = f"{model_info.input_hw[1]}×{model_info.input_hw[0]}"
+    _cnn_path    = resolve_model_path()
+    status_text  = f"System Online · {model_name} Loaded ({_cnn_path.name if _cnn_path else ''})"
+    tech_line    = "Deep Learning CNN · OpenCV · Streamlit"
+else:
+    model_name, input_size = "—", "—"
+    status_text  = "⚠ Model not found — see instructions below"
+    tech_line    = "OpenCV · Streamlit"
 
 st.markdown(f"""
 <div class='hero-banner'>
   <h1 class='hero-title'>🚨 VisionRescue</h1>
-  <p class='hero-subtitle'>Real-Time Road Accident Detection powered by Deep Learning CNN · OpenCV · Streamlit</p>
+  <p class='hero-subtitle'>Real-Time Road Accident Detection powered by {tech_line}</p>
   <div class='status-pill'>
     <div class='pulse-dot'></div>
-    {'System Online · Model Loaded (' + str(model_size_kb) + ' KB)' if model_exists else '⚠ Model file not found — see instructions below'}
+    {status_text}
   </div>
 </div>
 """, unsafe_allow_html=True)
@@ -635,9 +687,9 @@ st.markdown(f"""
 # Top Metric Row
 c1, c2, c3, c4 = st.columns(4)
 with c1:
-    st.markdown(f"<div class='metric-card'><div class='metric-value'>CNN</div><div class='metric-label'>Model Type</div></div>", unsafe_allow_html=True)
+    st.markdown(f"<div class='metric-card'><div class='metric-value'>{model_name}</div><div class='metric-label'>Model Type</div></div>", unsafe_allow_html=True)
 with c2:
-    st.markdown(f"<div class='metric-card'><div class='metric-value'>250×250</div><div class='metric-label'>Input Size</div></div>", unsafe_allow_html=True)
+    st.markdown(f"<div class='metric-card'><div class='metric-value'>{input_size}</div><div class='metric-label'>Input Size</div></div>", unsafe_allow_html=True)
 with c3:
     st.markdown(f"<div class='metric-card'><div class='metric-value'>{int(threshold*100)}%</div><div class='metric-label'>Threshold</div></div>", unsafe_allow_html=True)
 with c4:
@@ -650,9 +702,10 @@ if not model_exists:
                 border-radius:12px;padding:1.2rem;margin:1rem 0'>
       <b style='color:#f59e0b'>⚠️ Model Not Found</b>
       <p style='color:#94a3b8;margin:0.5rem 0 0'>
-        Place <code style='color:#fbbf24'>accident_model.pth</code> in the
-        <code style='color:#fbbf24'>saved_models/</code> folder, then refresh this page.
-        The model file is stored in Git LFS — run <code>git lfs pull</code> to download it.
+        Download the vision-language model once with
+        <code style='color:#fbbf24'>python download_model.py</code> (~2.6 GB, then fully offline),
+        or train the fallback CNN with <code style='color:#fbbf24'>python train.py --final</code>,
+        then refresh this page.
       </p>
     </div>
     """, unsafe_allow_html=True)
@@ -690,15 +743,23 @@ with tab1:
             """, unsafe_allow_html=True)
 
         if st.button("🚀 Start Detection", key="start_upload", disabled=not model_exists):
-            with tempfile.NamedTemporaryFile(delete=False, suffix=".mp4") as tfile:
-                tfile.write(uploaded_file.read())
+            suffix = Path(uploaded_file.name).suffix or ".mp4"
+            with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tfile:
+                tfile.write(uploaded_file.getvalue())
                 tmp_path = tfile.name
 
             st.markdown("<div class='section-header'><span class='section-icon'>🔍</span> Live Analysis</div>", unsafe_allow_html=True)
-            run_detection(
-                tmp_path, threshold, cooldown,
-                enable_email, email_cfg, skip_frames,
-            )
+            try:
+                run_detection(
+                    tmp_path, threshold, cooldown,
+                    enable_email, email_cfg, skip_frames,
+                    window_sec=window_sec, is_live=False, sample_sec=sample_sec,
+                )
+            finally:
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
     else:
         st.markdown("""
         <div style='background:var(--surface2);border:1px solid var(--border);border-radius:14px;
@@ -750,6 +811,7 @@ with tab2:
             run_detection(
                 source, threshold, cooldown,
                 enable_email, email_cfg, skip_frames,
+                window_sec=window_sec, is_live=True, sample_sec=sample_sec,
             )
 
 with tab3:
@@ -785,12 +847,12 @@ with tab3:
 
         # Show saved frames
         st.markdown("#### 🖼️ Captured Frames")
-        saved = sorted(Path("accident_frames").glob("*.jpg"), reverse=True)[:12]
+        saved = sorted(FRAMES_DIR.glob("*.jpg"), key=lambda p: p.stat().st_mtime, reverse=True)[:12]
         if saved:
             cols = st.columns(3)
             for idx, fp in enumerate(saved):
                 with cols[idx % 3]:
-                    st.image(str(fp), caption=fp.stem, use_column_width=True)
+                    st.image(str(fp), caption=fp.stem, width="stretch")
 
 
 # ── Footer ─────────────────────────────────────

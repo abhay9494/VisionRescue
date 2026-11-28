@@ -1,7 +1,10 @@
 # 🚨 VisionRescue — Real-Time Accident Detection System
 
-A deep learning–powered road accident detection system that monitors video feeds (dashcam / CCTV) 
-and raises instant alerts when an accident is detected.
+A road accident detection system that monitors video feeds (dashcam / CCTV / phone / drone)
+and raises instant alerts when an accident is detected. Detection is done by **Qwen3.5**, a
+vision-language model that runs **entirely on your own computer** (Intel OpenVINO on the
+laptop's Iris Xe GPU): it looks at the scene and answers *"is a road accident visible?"*,
+so it works on footage it was never trained on.
 
 ---
 
@@ -9,7 +12,9 @@ and raises instant alerts when an accident is detected.
 
 | Feature | Description |
 |---------|-------------|
-| 🧠 CNN Model | 4-layer Convolutional Neural Network (PyTorch) trained on accident/non-accident frames |
+| 🧠 Vision-Language Model | Qwen3.5-2B (INT8, OpenVINO) judges each analysed frame; runs offline on the iGPU/CPU |
+| 🛡️ False-alarm guard | Every suspicious frame is double-checked with a second, stricter question; ambulances, police lights, jams and parked cars are rejected |
+| 🔁 CNN fallback | The original MobileNetV3 / CNN classifier is still available (`DETECTOR=cnn`) |
 | 🎬 Video Upload | Upload MP4/AVI/MOV recordings for batch analysis |
 | 📡 Live CCTV | Connect to RTSP/HTTP IP camera streams or local webcam |
 | 📧 Email Alerts | Automatic email with captured frame via Gmail SMTP |
@@ -30,15 +35,45 @@ git lfs pull   # downloads the accident_model.pth (~86 MB)
 
 ### 2. Install Dependencies
 ```bash
+python -m venv venv
+venv\Scripts\activate          # Windows  (source venv/bin/activate on Linux/macOS)
 pip install -r requirements.txt
 ```
 
-### 3. Run the App
+### 3. Download the model (once, ~2.7 GB)
+```bash
+python download_model.py
+```
+Fetches `OpenVINO/Qwen3.5-2B-int8-ov` (Intel's official OpenVINO build of Qwen3.5-2B,
+Apache-2.0) into `models/qwen3.5-2b-int8-ov/`. After this nothing goes over the network:
+the model is loaded from that folder and runs on your machine. The first start compiles it
+for your GPU (~1 min); later starts reuse the compiled cache in `models/…/.ov_cache`.
+
+### 4. Configure `.env`
+```bash
+copy .env.example .env         # cp on Linux/macOS
+```
+Fill in `SENDER_EMAIL`, `GMAIL_APP_PASSWORD` and `RECIPIENT_EMAIL`. Personal data lives
+**only** in `.env` (git-ignored) — never in the code. Optional: `MODEL_PATH`.
+
+### 5. (Optional) Train the fallback CNN
+```bash
+python train.py --final
+```
+Only needed for `DETECTOR=cnn`: fine-tunes MobileNetV3 on `data/` and saves
+`saved_models/accident_mobilenetv3.pth`.
+
+### 6. Run the App
 ```bash
 streamlit run app.py
 ```
 
 The app opens at **http://localhost:8501** 🎉
+
+Check a single clip from the terminal (per-second scores and detected events):
+```bash
+python detector.py path\to\video.mp4
+```
 
 ---
 
@@ -46,31 +81,105 @@ The app opens at **http://localhost:8501** 🎉
 
 | Setting | Default | Description |
 |---------|---------|-------------|
-| Detection Threshold | 70% | Min accident probability to trigger alert |
-| Alert Cooldown | 8 s | Min gap between repeated alerts |
-| Process Every Nth Frame | 2 | Skip frames for faster processing |
-| Email Alerts | Off | Toggle + configure SMTP credentials |
+| Detection Threshold | VLM 0.55 · CNN calibrated | Combined P(accident) a frame needs to raise an accident |
+| Confirmation Window | VLM 0 s · CNN 1 s | VLM: 0 = one double-checked frame decides; 2 s also requires the next analysed frame (useful for 24/7 streams) |
+| Alert Cooldown | 8 s | Min video time between repeated alerts |
+| Analyse One Frame Every | 1 s (VLM) | Clips shorter than 8 s are always analysed every 0.5 s. ~2–5 s of computing per analysed frame on an Iris Xe GPU |
+| Process Every Nth Frame | 2 (CNN only) | Skip frames for faster processing |
+| Email Alerts | On if `.env` is complete | Sender/recipient prefilled from `.env`; the app password stays server-side |
 
 ### Email Setup (optional)
 1. Enable 2FA on your Google account
 2. Generate a [Gmail App Password](https://support.google.com/accounts/answer/185833)
-3. Enter sender Gmail, App Password, and recipient in the sidebar
+3. Put it in `.env` as `GMAIL_APP_PASSWORD` (with `SENDER_EMAIL` and `RECIPIENT_EMAIL`)
 
 ---
 
-## 🧠 Model Architecture
+## 🧠 Detection Pipeline
 
 ```
-Input (3 × 250 × 250)
-  → Conv2d(3→32)   + ReLU + MaxPool2d
-  → Conv2d(32→64)  + ReLU + MaxPool2d
-  → Conv2d(64→128) + ReLU + MaxPool2d
-  → Conv2d(128→256)+ ReLU + MaxPool2d
-  → Flatten
-  → Linear(256×13×13 → 512) + ReLU + Dropout(0.5)
-  → Linear(512 → 2)
-Output: [P(No Accident), P(Accident)]
+                                    ┌─ Q1 "is a road accident visible?"   P1 < 0.3 ──► normal frame
+video ──► 1 frame/s (0.5 s for ──► Qwen3.5-2B ┤
+          clips < 8 s), 768 px      (local)  └─ Q2 strict re-check        P = √(P1·P2) ≥ 0.55 ──► accident event ──► alert + e-mail
 ```
+
+1. **Frame sampling** (`detector.FrameSampler`, `detector.sample_period`) — one frame per
+   second of *video time*, two per second for clips shorter than 8 s (a crash in a short
+   clip may be on screen for a moment only). Any resolution and frame rate; 4K frames are
+   only decoded when analysed.
+2. **Question 1 — screen** (`vlm_detector.ACCIDENT_PROMPT`). The frame, resized to 768 px on
+   its long side, is shown to **Qwen3.5-2B** with a precise question: is a collision, a
+   vehicle hitting a person/object/barrier, or a crashed / overturned / burning / badly
+   damaged vehicle visible — while normal traffic, jams, parked cars and emergency vehicles
+   *without* a crash do not count. The probability of the one-token answer "Yes" is P1.
+   Most normal frames stop here (P1 < 0.3).
+3. **Question 2 — strict re-check** (`vlm_detector.CONFIRM_PROMPT`). Suspicious frames are
+   asked a second, differently worded question that is strict about look-alikes
+   (ambulances, police and fire crews, jams, road works). The frame's score is the
+   geometric mean √(P1·P2), so **both answers must agree**: in the night-time ambulance
+   video, question 1 was fooled by the flashing lights (up to 0.73) but question 2 never
+   went above 0.12, so no frame scored more than 0.30.
+4. **Event rule** (`detector.EventTracker`, settings in `detector.VLM_EVENT_DEFAULTS`) — a
+   frame scoring ≥ 0.55 opens an accident *event*; each crash is alerted once (cooldown)
+   and saved to `accident_frames/`.
+
+The model was pre-trained on billions of image-text pairs, so it recognises crashes in
+CCTV, dashcam, drone, phone and motorsport footage without being trained on any of it.
+P(accident) for each analysed frame is shown live and as a chart at the end.
+
+**Runs locally.** Weights: `models/qwen3.5-2b-int8-ov/` (Intel's INT8 OpenVINO build,
+2.7 GB). Inference: OpenVINO GenAI on the Intel Iris Xe iGPU (~2.2 s per question: one
+question for a normal frame, two for a suspicious one), or the CPU when no GPU is
+available. No API, no internet connection needed after the download.
+
+**Why not the CNN?** The original classifiers were trained on frames from ~30 CCTV clips.
+On new footage they mostly react to the camera style, not to the crash — see the benchmark.
+They remain available as a fallback (`DETECTOR=cnn` in `.env`, `train.py`).
+
+## 📊 Accuracy
+
+Measured on **90 labelled videos that no model here was trained on** — 39 with a crash,
+51 without — and scored per video: *accident* if at least one accident event is raised.
+
+| Source | Videos | What it tests |
+|--------|--------|---------------|
+| Our own test clips | 5 | night ambulance scene (no crash), aerial truck crash, race-track crash, normal traffic, CCTV crash compilation |
+| Nexar dashcam ([HF](https://huggingface.co/datasets/luuuulinnnn/nexar-collision-prediction)) | 30 | normal driving: day, night, rain, heavy traffic |
+| Accident-Videos ([HF](https://huggingface.co/datasets/pavitemple/Accident-Videos)) | 45 | CCTV: front, rear-end, pedestrian and object collisions + normal traffic |
+| UniData car-accident sample ([HF](https://huggingface.co/datasets/ud-smart-city/car-accident-video)) | 10 | short CCTV crashes, several at night or far away |
+
+| Detector (same frames for all) | Accuracy | Crashes caught | Normal videos falsely flagged |
+|--------------------------------|---------:|---------------:|------------------------------:|
+| Original CNN (`accident_model.pth`)¹ | 64 % | 11 / 39 | 4 / 51 |
+| MobileNetV3 retrained on `data/`¹ | 69 % | 12 / 39 | 1 / 51 |
+| Qwen3.5-2B, one question, 448 px | 81 % | 28 / 39 | 6 / 51 |
+| Qwen3.5-2B, one question, 768 px | 88 % | 30 / 39 | 2 / 51 |
+| **Qwen3.5-2B, two questions, 768 px (shipped)** | **88 %** | **28 / 39** | **0 / 51** |
+
+¹ at the threshold that suited it best on this benchmark — its most favourable setting.
+
+**All 5 of our own test clips are classified correctly**, with a wide margin: the two
+normal clips peak at 0.30 (ambulance) and 0.26, the three crashes at 0.86–0.97. Over all
+51 normal videos the highest score of any frame was 0.48, below the 0.55 alert line;
+detected crashes scored 0.58–0.98.
+
+**What it misses.** Most missed crashes are CCTV clips where the collision is a few pixels
+wide (far away or at night) and lasts a fraction of a second — four of the UniData clips
+never score above 0.08, because no single frame shows a crash. The detector judges still
+frames, so it needs the crash or its aftermath (wreck, debris, a fallen rider) to be
+visible in at least one analysed frame. For the same reason, crashes filmed *by a camera
+on the crashing vehicle itself* (helmet cameras) are harder: the frame shows the road or
+sky tumbling rather than a crash scene. Reworded questions and an extra "first-person
+crash" question were tried; the extra question raised false alarms on ordinary dashcam
+driving, so it was not shipped.
+
+Measure it on your own clips (same sampling and rule as the app):
+```bash
+python evaluate.py D:\my_clips      # expects my_clips\accident\*.mp4 and my_clips\normal\*.mp4
+```
+
+Run the tests with `python -m unittest discover -s tests -v`
+(add `RUN_VLM_TESTS=1` to also load the real model).
 
 ---
 
@@ -79,9 +188,20 @@ Output: [P(No Accident), P(Accident)]
 ```
 VisionRescue/
 ├── app.py                  ← Enhanced Streamlit app (premium UI)
-├── accident.py             ← Original app from repo
+├── accident.py             ← Minimal app (same detector)
+├── detector.py             ← Model selection, CNN classifier, frame sampling, event logic, CLI
+├── vlm_detector.py         ← Qwen3.5 vision-language judge (OpenVINO, runs locally)
+├── download_model.py       ← One-time download of the VLM into models/
+├── evaluate.py             ← Accuracy on your own labelled videos (eval_videos/)
+├── train.py                ← Fine-tunes the fallback MobileNetV3 on data/
+├── extract_frames.py       ← Turns your videos into labelled training frames
+├── tests/                  ← Unit tests (python -m unittest discover -s tests)
+├── .env.example            ← Template for .env (personal settings, git-ignored)
+├── models/
+│   └── qwen3.5-2b-int8-ov/ ← VLM weights (download_model.py, git-ignored)
 ├── saved_models/
-│   └── accident_model.pth  ← Trained CNN weights (~86 MB, via Git LFS)
+│   ├── accident_mobilenetv3.pth ← Fallback CNN from train.py
+│   └── accident_model.pth  ← Original CNN weights (~86 MB, via Git LFS)
 ├── accident_frames/        ← Auto-saved accident frames
 ├── .streamlit/
 │   └── config.toml         ← Dark theme + server settings

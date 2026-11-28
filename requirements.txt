@@ -1,7 +1,11 @@
-streamlit>=1.31.0
+streamlit>=1.50.0
 torch>=2.0.0
 torchvision>=0.15.0
 opencv-python>=4.9.0.80
 numpy>=1.24.0
 Pillow>=10.0.0
 requests>=2.31.0
+python-dotenv>=1.0.0
+# Vision-language model (Qwen3.5) runtime: Intel OpenVINO, runs on the Iris Xe GPU or the CPU
+openvino-genai>=2026.4.0
+huggingface_hub>=0.30.0
