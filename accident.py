@@ -58,7 +58,7 @@ def real_time_detection(video_source, is_live):
     cap = cv2.VideoCapture(video_source)
     fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
     duration = None if is_live else (cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0) / fps
-    # VLM: 1 frame/s (2/s for clips under 8 s), CNN: every 2nd frame
+    # VLM: 1 frame/s (4/s for clips under 8 s), CNN: every 2nd frame
     sampler = FrameSampler(sample_period(model, duration), every=2)
     stframe = st.empty()
     st.markdown("### Detecting... Alerts will be sent on detection.")

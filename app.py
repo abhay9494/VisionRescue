@@ -374,7 +374,7 @@ def run_detection(video_source, threshold: float, cooldown: int,
         model, threshold=threshold, window_sec=window_sec, cooldown_sec=float(cooldown),
     ))
     total_video_frames = 0 if is_live else int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    # VLM: one analysed frame per `period` seconds of video (twice per second for short
+    # VLM: one analysed frame per `period` seconds of video (four times per second for short
     # clips, where a crash may be on screen for only a moment); CNN: every Nth frame.
     period = sample_period(model, None if is_live else total_video_frames / fps, sample_sec) if is_vlm else 0.0
     sampler = FrameSampler(period, skip_frames)

@@ -84,7 +84,7 @@ python detector.py path\to\video.mp4
 | Detection Threshold | VLM 0.55 · CNN calibrated | Combined P(accident) a frame needs to raise an accident |
 | Confirmation Window | VLM 0 s · CNN 1 s | VLM: 0 = one double-checked frame decides; 2 s also requires the next analysed frame (useful for 24/7 streams) |
 | Alert Cooldown | 8 s | Min video time between repeated alerts |
-| Analyse One Frame Every | 1 s (VLM) | Clips shorter than 8 s are always analysed every 0.5 s. ~2–5 s of computing per analysed frame on an Iris Xe GPU |
+| Analyse One Frame Every | 1 s (VLM) | Clips shorter than 8 s are always analysed every 0.25 s. ~2–5 s of computing per analysed frame on an Iris Xe GPU |
 | Process Every Nth Frame | 2 (CNN only) | Skip frames for faster processing |
 | Email Alerts | On if `.env` is complete | Sender/recipient prefilled from `.env`; the app password stays server-side |
 
@@ -99,13 +99,13 @@ python detector.py path\to\video.mp4
 
 ```
                                     ┌─ Q1 "is a road accident visible?"   P1 < 0.3 ──► normal frame
-video ──► 1 frame/s (0.5 s for ──► Qwen3.5-2B ┤
+video ──► 1 frame/s (4/s for  ──► Qwen3.5-2B ┤
           clips < 8 s), 768 px      (local)  └─ Q2 strict re-check        P = √(P1·P2) ≥ 0.55 ──► accident event ──► alert + e-mail
 ```
 
 1. **Frame sampling** (`detector.FrameSampler`, `detector.sample_period`) — one frame per
-   second of *video time*, two per second for clips shorter than 8 s (a crash in a short
-   clip may be on screen for a moment only). Any resolution and frame rate; 4K frames are
+   second of *video time*, four per second for clips shorter than 8 s (in a short CCTV
+   clip the collision may be on screen for a quarter of a second). Any resolution and frame rate; 4K frames are
    only decoded when analysed.
 2. **Question 1 — screen** (`vlm_detector.ACCIDENT_PROMPT`). The frame, resized to 768 px on
    its long side, is shown to **Qwen3.5-2B** with a precise question: is a collision, a
@@ -148,30 +148,48 @@ Measured on **90 labelled videos that no model here was trained on** — 39 with
 | Accident-Videos ([HF](https://huggingface.co/datasets/pavitemple/Accident-Videos)) | 45 | CCTV: front, rear-end, pedestrian and object collisions + normal traffic |
 | UniData car-accident sample ([HF](https://huggingface.co/datasets/ud-smart-city/car-accident-video)) | 10 | short CCTV crashes, several at night or far away |
 
-| Detector (same frames for all) | Accuracy | Crashes caught | Normal videos falsely flagged |
+| Detector (same 90 videos) | Accuracy | Crashes caught | Normal videos falsely flagged |
 |--------------------------------|---------:|---------------:|------------------------------:|
 | Original CNN (`accident_model.pth`)¹ | 64 % | 11 / 39 | 4 / 51 |
 | MobileNetV3 retrained on `data/`¹ | 69 % | 12 / 39 | 1 / 51 |
 | Qwen3.5-2B, one question, 448 px | 81 % | 28 / 39 | 6 / 51 |
 | Qwen3.5-2B, one question, 768 px | 88 % | 30 / 39 | 2 / 51 |
-| **Qwen3.5-2B, two questions, 768 px (shipped)** | **88 %** | **28 / 39** | **0 / 51** |
+| **Qwen3.5-2B, two questions, 768 px (shipped)**² | **87 %** | **27 / 39** | **0 / 51** |
 
 ¹ at the threshold that suited it best on this benchmark — its most favourable setting.
+² measured through the app's own code (`detector.load_detector` → the app's frame
+sampling → the event rule), exactly as an uploaded video is processed. The other rows
+were scored offline on the same videos with slightly different frame timing.
 
 **All 5 of our own test clips are classified correctly**, with a wide margin: the two
-normal clips peak at 0.30 (ambulance) and 0.26, the three crashes at 0.86–0.97. Over all
-51 normal videos the highest score of any frame was 0.48, below the 0.55 alert line;
-detected crashes scored 0.58–0.98.
+normal clips peak at 0.30 (ambulance) and 0.29, the three crashes at 0.86–0.97, and the
+race-track crash is flagged at 2.0 s (the crash happens at 1.4–4 s). Over all 51 normal
+videos no frame reached the 0.55 alert line (highest 0.48).
+
+### Held-out check on a new kind of footage
+
+After all settings above were fixed, the shipped detector was run on 50 clips from a
+dataset it had never been tuned on — motorcycle **helmet-camera** crashes and normal
+rides ([smart-dashcam](https://huggingface.co/datasets/smart-dashcam/motorcycle-accident-driving-datasets)):
+
+| | Crashes caught | Normal rides falsely flagged |
+|--|--:|--:|
+| 25 crash + 25 normal clips | 9 / 25 | **0 / 25** |
+
+(measured with 0.5 s sampling, before short clips were switched to 0.25 s.)
+
+**In total: 140 videos, 0 of 76 normal videos falsely flagged.**
 
 **What it misses.** Most missed crashes are CCTV clips where the collision is a few pixels
 wide (far away or at night) and lasts a fraction of a second — four of the UniData clips
-never score above 0.08, because no single frame shows a crash. The detector judges still
+never score above 0.11, because no single frame shows a crash. The detector judges still
 frames, so it needs the crash or its aftermath (wreck, debris, a fallen rider) to be
 visible in at least one analysed frame. For the same reason, crashes filmed *by a camera
-on the crashing vehicle itself* (helmet cameras) are harder: the frame shows the road or
-sky tumbling rather than a crash scene. Reworded questions and an extra "first-person
-crash" question were tried; the extra question raised false alarms on ordinary dashcam
-driving, so it was not shipped.
+on the crashing vehicle itself* (helmet cameras) are the weakest case (9 of 25 above): the
+frame shows the road or sky tumbling rather than a crash scene. Reworded questions and an
+extra "first-person crash" question were tried; the extra question raised false alarms on
+ordinary dashcam driving, so it was not shipped — the detector is tuned to stay quiet on
+normal footage rather than to guess.
 
 Measure it on your own clips (same sampling and rule as the app):
 ```bash
